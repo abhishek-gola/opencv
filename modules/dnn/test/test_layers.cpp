@@ -42,6 +42,7 @@
 #include "test_precomp.hpp"
 #include <opencv2/core/ocl.hpp>
 #include <opencv2/core/fast_math.hpp>
+#include <opencv2/core/parallel/parallel_backend.hpp>
 #include "npy_blob.hpp"
 #include <opencv2/dnn/shape_utils.hpp>
 #include <opencv2/dnn/all_layers.hpp>
@@ -61,6 +62,69 @@ static String _tf(TString filename)
     if(len > 0 && basetestdir[len-1] != '/' && basetestdir[len-1] != '\\')
         return (basetestdir + "/dnn/layers") + filename;
     return (basetestdir + "dnn/layers/") + filename;
+}
+
+#if GTEST_HAS_DEATH_TEST
+class NonZeroGroupingBackend CV_FINAL : public cv::parallel::ParallelForAPI
+{
+public:
+    NonZeroGroupingBackend() : calls(0) {}
+
+    void parallel_for(int tasks, FN_parallel_for_body_cb_t callback, void* data) CV_OVERRIDE
+    {
+        const int firstEnd = calls++ == 0 ? std::min(2, tasks) : 1;
+        callback(0, firstEnd, data);
+        for (int stripe = firstEnd; stripe < tasks; ++stripe)
+            callback(stripe, stripe + 1, data);
+    }
+
+    int getThreadNum() const CV_OVERRIDE { return 0; }
+    int getNumThreads() const CV_OVERRIDE { return 4; }
+    int setNumThreads(int) CV_OVERRIDE { return 4; }
+    const char* getName() const CV_OVERRIDE { return "NonZeroGrouping"; }
+
+    int calls;
+};
+#endif
+
+TEST(Layer_NonZeroDeathTest, partition_independence)
+{
+#if GTEST_HAS_DEATH_TEST
+    // Re-execution needs GTest's saved working directory; otherwise use fork on POSIX.
+    const bool canReexec = ::testing::UnitTest::GetInstance()->original_working_dir()[0] != '\0';
+#if defined(_WIN32)
+    if (!canReexec)
+        throw SkipTestException("NonZero partition test requires GTest subprocess support");
+#endif
+    ::testing::GTEST_FLAG(death_test_style) = canReexec ? "threadsafe" : "fast";
+    // Keep the process-global backend override in the child, including on assertion failure.
+    EXPECT_EXIT(([] {
+        Mat input(4, 8, CV_32F, Scalar(1));
+        LayerParams params;
+        Ptr<Layer> layer = NonZeroLayer::create(params);
+        std::vector<Mat> inputs{input}, internals;
+        std::vector<Mat> outputs{Mat(2, (int)input.total(), CV_64S, Scalar(-999))};
+        auto backend = std::make_shared<NonZeroGroupingBackend>();
+        cv::parallel::setParallelForBackend(backend, false);
+        cv::setNumThreads(4);
+        layer->forward(inputs, outputs, internals);
+
+        ASSERT_EQ(2, backend->calls);
+        ASSERT_EQ((size_t)1, outputs.size());
+        ASSERT_EQ(2, outputs[0].dims);
+        ASSERT_EQ(input.dims, outputs[0].rows);
+        ASSERT_EQ((int)input.total(), outputs[0].cols);
+        ASSERT_EQ(CV_64SC1, outputs[0].type());
+        for (int i = 0; i < (int)input.total(); ++i)
+        {
+            EXPECT_EQ(i / input.cols, outputs[0].ptr<int64>(0)[i]) << "column " << i;
+            EXPECT_EQ(i % input.cols, outputs[0].ptr<int64>(1)[i]) << "column " << i;
+        }
+        std::exit(::testing::Test::HasFailure() ? EXIT_FAILURE : EXIT_SUCCESS);
+    }()), ::testing::ExitedWithCode(EXIT_SUCCESS), "");
+#else
+    throw SkipTestException("NonZero partition test requires Google Test process isolation");
+#endif
 }
 
 void testReshape(const MatShape& inputShape, const MatShape& targetShape,
@@ -165,6 +229,20 @@ TEST_P(Layer_SDPA_Kernels, Accuracy)
 // boundary, exercising both zero and accumulate modes with odd-sized tails.
 INSTANTIATE_TEST_CASE_P(/**/, Layer_SDPA_Kernels, testing::Combine(
     testing::Values(1, 5), testing::Values(1, 7, 259), testing::Values(1, 17, 65)));
+
+// An empty query gives an empty output instead of an exception.
+TEST(Layer_SDPA, empty_query)
+{
+    const int qShape[] = {1, 2, 0, 8}, ktShape[] = {1, 2, 8, 5}, vShape[] = {1, 2, 5, 4};
+    Mat q(4, qShape, CV_32F), kt(4, ktShape, CV_32F), v(4, vShape, CV_32F);
+    randu(kt, -1.f, 1.f);
+    randu(v, -1.f, 1.f);
+    Ptr<Layer> layer = SDPALayer::create(LayerParams());
+    std::vector<Mat> inputs{q, kt, v}, outputs;
+    ASSERT_NO_THROW(runLayer(layer, inputs, outputs));
+    ASSERT_EQ(1u, outputs.size());
+    EXPECT_EQ(MatShape({1, 0, 8}), shape(outputs[0]));
+}
 
 // QuantizeLinear requires exactly one output, which the shared runLayer() does not request.
 static Mat runQuantizeLinear(LayerParams& lp, std::vector<Mat>& inputs)
@@ -1376,6 +1454,112 @@ INSTANTIATE_TEST_CASE_P(/**/, Layer_Attention_v_hidden, Combine(
     Values(16, 32, 48),  // Hv < C, Hv == C, Hv > C
     Values(3, 2)         // output_ndims
 ));
+
+// 600 tokens give three blocks of 256 keys, the last one partial
+TEST(Layer_Attention, flash_across_kv_blocks)
+{
+    ScopedNoMlas noMlas;
+    const int B = 2, S = 600, C = 32, NH = 2, d = C / NH;
+    std::vector<int> qkv_hidden_sizes = { C, C, C };
+    Mat W(C, 3 * C, CV_32F), bias(std::vector<int>{3 * C}, CV_32F), x(std::vector<int>{B, S, C}, CV_32F);
+    randu(W, -0.3f, 0.3f); randu(bias, -0.3f, 0.3f); randu(x, -1.f, 1.f);
+    LayerParams lp;
+    lp.blobs.push_back(W);
+    lp.blobs.push_back(bias);
+    lp.set("num_heads", NH);
+    lp.set("qkv_hidden_sizes", DictValue::arrayInt(&qkv_hidden_sizes[0], qkv_hidden_sizes.size()));
+    Ptr<AttentionLayer> layer = AttentionLayer::create(lp);
+
+    std::vector<MatShape> outShapes, internals;
+    layer->getMemoryShapes({shape(x)}, 1, outShapes, internals);
+    EXPECT_EQ((size_t)1, internals[1].total()) << "no S x S score matrix without a mask";
+
+    std::vector<Mat> in(1, x), out;
+    runLayer(layer, in, out);
+
+    Mat P = x.reshape(1, B * S) * W + repeat(Mat(1, 3 * C, CV_32F, bias.ptr<float>()), B * S, 1);
+    Mat ref(B * S, C, CV_32F);
+    for (int b = 0; b < B; b++)
+        for (int h = 0; h < NH; h++) {
+            Mat rows = P.rowRange(b * S, (b + 1) * S);
+            Mat q = rows.colRange(h * d, (h + 1) * d);
+            Mat k = rows.colRange(C + h * d, C + (h + 1) * d);
+            Mat v = rows.colRange(2 * C + h * d, 2 * C + (h + 1) * d);
+            Mat s = q * k.t() * (1.0 / std::sqrt((double)d));
+            for (int r = 0; r < S; r++) {
+                double mx; minMaxLoc(s.row(r), nullptr, &mx);
+                Mat e; exp(s.row(r) - mx, e);
+                Mat(e / sum(e)[0]).copyTo(s.row(r));
+            }
+            Mat(s * v).copyTo(ref(Range(b * S, (b + 1) * S), Range(h * d, (h + 1) * d)));
+        }
+    normAssert(ref.reshape(1, std::vector<int>{B, S, C}), out[0]);
+}
+
+// The additive mask is applied per score tile; shapes broadcast right-aligned to [B, NH, S, S].
+TEST(Layer_Attention, flash_with_mask)
+{
+    const int B = 2, S = 600, C = 32, NH = 2, d = C / NH;
+    std::vector<int> qkv_hidden_sizes = { C, C, C };
+    Mat W(C, 3 * C, CV_32F), bias(std::vector<int>{3 * C}, CV_32F), x(std::vector<int>{B, S, C}, CV_32F);
+    randu(W, -0.3f, 0.3f); randu(bias, -0.3f, 0.3f); randu(x, -1.f, 1.f);
+    LayerParams lp;
+    lp.blobs.push_back(W);
+    lp.blobs.push_back(bias);
+    lp.set("num_heads", NH);
+    lp.set("qkv_hidden_sizes", DictValue::arrayInt(&qkv_hidden_sizes[0], qkv_hidden_sizes.size()));
+    Mat P = x.reshape(1, B * S) * W + repeat(Mat(1, 3 * C, CV_32F, bias.ptr<float>()), B * S, 1);
+
+    const std::vector<std::vector<int> > maskShapes = { {S, S}, {B, 1, 1, S}, {B, NH, S, S}, {NH, S, 1} };
+    for (const std::vector<int>& ms : maskShapes)
+    {
+        SCOPED_TRACE(cv::format("mask %s", MatShape(ms).str().c_str()));
+        Mat mask(ms, CV_32F);
+        randu(mask, -2.f, 2.f);
+        if (ms.back() == S)
+        {
+            // every 7th key is masked out completely
+            Mat rows = mask.reshape(1, (int)(mask.total() / S));
+            for (int j = 3; j < S; j += 7)
+                rows.col(j).setTo(-INFINITY);
+        }
+        auto maskAt = [&](int b, int h, int q, int k) {
+            const int idx[4] = {b, h, q, k}, nd = (int)ms.size();
+            size_t ofs = 0;
+            for (int t = 0; t < nd; t++)
+                ofs = ofs * ms[t] + (ms[t] == 1 ? 0 : idx[4 - nd + t]);
+            return mask.ptr<float>()[ofs];
+        };
+
+        Ptr<AttentionLayer> layer = AttentionLayer::create(lp);
+        std::vector<MatShape> outShapes, internals;
+        layer->getMemoryShapes({shape(x), shape(mask)}, 1, outShapes, internals);
+        EXPECT_EQ((size_t)1, internals[1].total()) << "no S x S score matrix with a mask";
+
+        std::vector<Mat> in{x, mask}, out;
+        runLayer(layer, in, out);
+
+        Mat ref(B * S, C, CV_32F);
+        for (int b = 0; b < B; b++)
+            for (int h = 0; h < NH; h++) {
+                Mat rows = P.rowRange(b * S, (b + 1) * S);
+                Mat q = rows.colRange(h * d, (h + 1) * d);
+                Mat k = rows.colRange(C + h * d, C + (h + 1) * d);
+                Mat v = rows.colRange(2 * C + h * d, 2 * C + (h + 1) * d);
+                Mat s = q * k.t() * (1.0 / std::sqrt((double)d));
+                for (int r = 0; r < S; r++) {
+                    float* sr = s.ptr<float>(r);
+                    for (int j = 0; j < S; j++)
+                        sr[j] += maskAt(b, h, r, j);
+                    double mx; minMaxLoc(s.row(r), nullptr, &mx);
+                    Mat e; exp(s.row(r) - mx, e);
+                    Mat(e / sum(e)[0]).copyTo(s.row(r));
+                }
+                Mat(s * v).copyTo(ref(Range(b * S, (b + 1) * S), Range(h * d, (h + 1) * d)));
+            }
+        normAssert(ref.reshape(1, std::vector<int>{B, S, C}), out[0]);
+    }
+}
 
 typedef testing::TestWithParam<tuple<Vec4i, Vec2i, bool> > Scale_untrainable;
 TEST_P(Scale_untrainable, Accuracy)
@@ -3040,6 +3224,46 @@ TEST_P(Layer_Test_Resize, nearest_int64_keeps_precision)
     const int64_t* outData = out.ptr<int64_t>();
     for (int i = 0; i < 4; ++i)
         EXPECT_EQ(vals[i / 2], outData[i]) << "i=" << i;
+}
+
+// tf_crop_and_resize with a box that reaches the input edge maps the last
+// output pixel exactly onto the last input pixel, which is inside the input.
+// Bilinear used to treat it as out of bounds and write extrapolation_value.
+TEST_P(Layer_Test_Resize, tf_crop_and_resize_bilinear_edge)
+{
+    int backendId = get<0>(GetParam());
+    int targetId = get<1>(GetParam());
+    if (backendId != DNN_BACKEND_OPENCV)
+        throw SkipTestException("Resize2 layer is implemented for the OpenCV backend only");
+
+    Mat inp(std::vector<int>{1, 1, 4, 4}, CV_32F);
+    for (int i = 0; i < 16; ++i)
+        inp.ptr<float>()[i] = (float)i;
+
+    LayerParams lp;
+    lp.type = "Resize2";
+    lp.name = "testLayer";
+    lp.set("height", 3);
+    lp.set("width", 3);
+    lp.set("interpolation", "bilinear");
+    lp.set("coordinate_transformation_mode", "tf_crop_and_resize");
+    lp.set("extrapolation_value", -1.f);
+
+    Net net;
+    net.addLayerToPrev(lp.name, lp.type, lp);
+    net.setInput(inp);
+    net.setPreferableBackend(backendId);
+    net.setPreferableTarget(targetId);
+    Mat out = net.forward();
+
+    const float ref[] = {
+         0.f,  1.5f,  3.f,
+         6.f,  7.5f,  9.f,
+        12.f, 13.5f, 15.f
+    };
+    ASSERT_EQ(9, (int)out.total());
+    for (int i = 0; i < 9; ++i)
+        EXPECT_FLOAT_EQ(ref[i], out.ptr<float>()[i]) << "i=" << i;
 }
 
 INSTANTIATE_TEST_CASE_P(/**/, Layer_Test_Resize, dnnBackendsAndTargets());
@@ -5999,5 +6223,25 @@ INSTANTIATE_TEST_CASE_P(/**/, Layer_Test_Reduce_Unsigned, Values(
     CV_32U,
     CV_64U
 ));
+
+TEST(Layer_Test_IsInf, NoDetection)
+{
+    LayerParams lp;
+    lp.type = "IsInf";
+    lp.name = "testIsInf";
+    lp.set("detect_positive", 0);
+    lp.set("detect_negative", 0);
+    Ptr<Layer> layer = LayerFactory::createLayerInstance("IsInf", lp);
+
+    const float inf = std::numeric_limits<float>::infinity();
+    float data[] = {1.f, inf, -inf, 0.f};
+    Mat input(1, 4, CV_32F, data);
+    std::vector<Mat> inputs = {input}, outputs;
+    runLayer(layer, inputs, outputs);
+
+    ASSERT_EQ(outputs.size(), (size_t)1);
+    for (int i = 0; i < 4; i++)
+        EXPECT_EQ(outputs[0].ptr<uchar>()[i], 0) << "index " << i;
+}
 
 }} // namespace

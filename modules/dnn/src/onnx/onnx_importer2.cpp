@@ -1382,9 +1382,11 @@ void ONNXImporter2::parseMaxUnpool(LayerParams& layerParams, const opencv_onnx::
     if (layerParams.has("pad"))
     {
         DictValue pads = layerParams.get("pad");
-        CV_CheckEQ(pads.size(), 2, "");
-        pool_pad_w = pads.get<int>(0);
-        pool_pad_h = pads.get<int>(1);
+        CV_CheckEQ(pads.size(), 4, "DNN/ONNX: MaxUnpool expects 4 pads values for 2D input");
+        pool_pad_h = pads.get<int>(0);
+        pool_pad_w = pads.get<int>(1);
+        CV_CheckEQ(pads.get<int>(2), pool_pad_h, "DNN/ONNX: MaxUnpool supports only symmetric pads");
+        CV_CheckEQ(pads.get<int>(3), pool_pad_w, "DNN/ONNX: MaxUnpool supports only symmetric pads");
     }
     layerParams.set("pool_pad_w", pool_pad_w);
     layerParams.set("pool_pad_h", pool_pad_h);
@@ -1517,10 +1519,11 @@ void ONNXImporter2::parseConstant(LayerParams& layerParams, const opencv_onnx::N
         }
         else if (layerParams.has("value_int"))
         {
-            int v = layerParams.get<int>("value_int");
+            // ONNX value_int and value_ints are int64
+            int64 v = layerParams.get<int64>("value_int");
             int sizes[] = { 1 };
-            m.create(1, sizes, CV_32S);
-            m.at<int>(0) = v;
+            m.create(1, sizes, CV_64S);
+            m.at<int64>(0) = v;
         }
         else if (layerParams.has("value_floats"))
         {
@@ -1535,8 +1538,8 @@ void ONNXImporter2::parseConstant(LayerParams& layerParams, const opencv_onnx::N
             const DictValue& arr = layerParams.get("value_ints");
             int n = (int)arr.size();
             int sizes[] = { n };
-            m.create(1, sizes, CV_32S);
-            for (int i = 0; i < n; ++i) m.at<int>(i) = arr.get<int>(i);
+            m.create(1, sizes, CV_64S);
+            for (int i = 0; i < n; ++i) m.at<int64>(i) = arr.get<int64>(i);
         }
         else
         {
@@ -2393,6 +2396,9 @@ void ONNXImporter2::parseHammingWindow(LayerParams& layerParams, const opencv_on
 void ONNXImporter2::parseDFT(LayerParams& layerParams, const opencv_onnx::NodeProto& node_proto)
 {
     layerParams.type = "DFT";
+    int onnx_opset = onnx_opset_map.count(str_domain_ai_onnx) ? onnx_opset_map.at(str_domain_ai_onnx) : 17;
+    if (onnx_opset >= 20 && !layerParams.has("axis"))
+        layerParams.set("axis", -2);
     addLayer(layerParams, node_proto);
 }
 void ONNXImporter2::parseGridSample(LayerParams& layerParams, const opencv_onnx::NodeProto& node_proto)

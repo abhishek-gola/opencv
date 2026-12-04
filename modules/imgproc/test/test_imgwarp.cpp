@@ -640,6 +640,45 @@ TEST(Imgproc_resize_area, regression)
     check_resize_area<ushort>(expected, actual, 1.0);
 }
 
+CV_ENUM(MultiChannelResizeInter, cv::INTER_LINEAR, cv::INTER_AREA);
+typedef testing::TestWithParam<testing::tuple<MultiChannelResizeInter, int>> Imgproc_ResizeMultiChannel;
+
+TEST_P(Imgproc_ResizeMultiChannel, smoke)
+{
+    int mode = get<0>(GetParam());
+    int cn = get<1>(GetParam());
+
+    cv::Mat src(64, 64, CV_8UC(cn));
+    cv::randu(src, 0, 255);
+
+    std::vector<cv::Mat> srcChannels;
+    cv::split(src, srcChannels);
+
+    cv::Size dsize = (mode == cv::INTER_LINEAR) ? cv::Size(32, 32) : cv::Size(31, 31);
+
+    cv::Mat dstMulti;
+    ASSERT_NO_THROW(cv::resize(src, dstMulti, dsize, 0, 0, mode));
+    EXPECT_EQ(dstMulti.channels(), cn);
+    EXPECT_EQ(dstMulti.size(), dsize);
+
+    std::vector<cv::Mat> dstChannels(cn);
+    for (int i = 0; i < cn; i++)
+        cv::resize(srcChannels[i], dstChannels[i], dsize, 0, 0, mode);
+
+    cv::Mat dstMerged;
+    cv::merge(dstChannels, dstMerged);
+
+    EXPECT_LE(cv::norm(dstMulti, dstMerged, cv::NORM_INF), 1)
+        << "Multi-channel resize (cn=" << cn << ", mode=" << mode
+        << ") does not match per-channel resize";
+}
+
+INSTANTIATE_TEST_CASE_P(/**/,
+    Imgproc_ResizeMultiChannel,
+        testing::Combine(
+            testing::Values(cv::INTER_LINEAR, cv::INTER_AREA),
+            testing::Values(5, 8, 9)));
+
 TEST(Imgproc_resize_area, regression_half_round)
 {
     static uchar input_data[32 * 32];
@@ -815,7 +854,7 @@ TEST(Resize, Area_fractional_shared_rows)
 
 TEST(Resize, Area_half)
 {
-    const int size = 1000;
+    const Size size(258, 130);
     int types[] = { CV_8UC1, CV_8UC4,
                     CV_16UC1, CV_16UC4,
                     CV_16SC1, CV_16SC3, CV_16SC4,
@@ -831,8 +870,8 @@ TEST(Resize, Area_half)
         SCOPED_TRACE(depth);
         SCOPED_TRACE(cn);
 
-        cv::Mat src(size, size, type), dst_actual(size >> 1, size >> 1, type),
-            dst_reference(size >> 1, size >> 1, type);
+        cv::Mat src(size, type), dst_actual(size.height >> 1, size.width >> 1, type),
+            dst_reference(size.height >> 1, size.width >> 1, type);
 
         rng.fill(src, cv::RNG::UNIFORM, -1000, 1000, true);
 
