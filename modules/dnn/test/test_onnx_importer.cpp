@@ -268,22 +268,32 @@ public:
         Mat KT = blobFromNPY(_tf("data/input_" + basename + "_1.npy"));
         Mat V  = blobFromNPY(_tf("data/input_" + basename + "_2.npy"));
 
-        Net net = readNetFromONNX(_tf("models/" + basename + ".onnx", required));
-        ASSERT_FALSE(net.empty());
-        net.setPreferableBackend(backend);
-        net.setPreferableTarget(target);
+        auto run = [&](Mat& result) {
+            Net net = readNetFromONNX(_tf("models/" + basename + ".onnx", required));
+            ASSERT_FALSE(net.empty());
+            net.setPreferableBackend(backend);
+            net.setPreferableTarget(target);
 
-        net.setInputsNames({"0", "1", "2"});
-        net.setInput(Q,  "0");
-        net.setInput(KT, "1");
-        net.setInput(V,  "2");
-        Mat out = net.forward("");
+            net.setInputsNames({"0", "1", "2"});
+            net.setInput(Q,  "0");
+            net.setInput(KT, "1");
+            net.setInput(V,  "2");
+            result = net.forward("");
+        };
+        Mat out, outNoMlas;
+        run(out);
+        {
+            ScopedNoMlas noMlas;
+            run(outNoMlas);
+        }
 
         // The models are generated with scale = sqrt(head_dim).
         Mat ref = sdpaReference(Q, KT, V, std::sqrt((float)Q.size[3]));
 
         EXPECT_EQ(ref.shape(), out.shape());
         normAssert(ref, out, basename.c_str(), l1 ? l1 : default_l1, lInf ? lInf : default_lInf);
+        normAssert(ref, outNoMlas, (basename + " without MLAS").c_str(),
+                   l1 ? l1 : default_l1, lInf ? lInf : default_lInf);
     }
 };
 
@@ -323,6 +333,34 @@ TEST_P(Test_ONNX_layers, MaxPooling_double)
 TEST_P(Test_ONNX_layers, MaxUnpool_non_square)
 {
     testONNXModels("maxunpool_non_square", npy, 0, 0, false, false, 2);
+}
+
+// pads are [top, left, bottom, right]; unequal H and W pads catch swapped axes.
+TEST_P(Test_ONNX_layers, MaxUnpool_pads)
+{
+    testONNXModels("maxunpool_pads", npy, 0, 0, false, false, 2);
+}
+
+// DeformConv cases the conformance tests don't cover: groups, offset groups, batch 2, strides,
+// dilations, asymmetric pads, and a mask without a bias.
+TEST_P(Test_ONNX_layers, DeformConv_groups_stride_dilation)
+{
+    if (backend != DNN_BACKEND_OPENCV || target != DNN_TARGET_CPU)
+        throw SkipTestException("Only CPU is supported");
+    testONNXModels("deform_conv_groups_stride_dilation", npy, 0, 0, false, false, 4);
+}
+
+TEST_P(Test_ONNX_layers, DeformConv_mask_no_bias)
+{
+    if (backend != DNN_BACKEND_OPENCV || target != DNN_TARGET_CPU)
+        throw SkipTestException("Only CPU is supported");
+    testONNXModels("deform_conv_mask_no_bias", npy, 0, 0, false, false, 4);
+}
+
+// Opset 20 removed DFT's axis attribute; with no axis input, the axis defaults to -2.
+TEST_P(Test_ONNX_layers, DFT_opset20_default_axis)
+{
+    testONNXModels("dft_opset20_default_axis", npy, 0, 0, false, false);
 }
 
 TEST_P(Test_ONNX_layers, Convolution)
@@ -783,6 +821,30 @@ TEST_P(Test_ONNX_layers, Cast)
 TEST_P(Test_ONNX_layers, Power)
 {
     testONNXModels("pow2", npy, 0, 0, false, false);
+}
+
+// An int64 base keeps its type, so x^0.5 must truncate sqrt(x), not round the exponent to 0.
+TEST_P(Test_ONNX_layers, PowIntBaseFloatExponent)
+{
+    testONNXModels("pow_int_base_float_exp", npy, 0, 0, false, true, 2);
+}
+
+// A single constant exponent (as in Florence-2): (r^2)^1.5 must give r^3 exactly, not r^3 - 1.
+TEST_P(Test_ONNX_layers, PowIntBaseScalarExponent)
+{
+    testONNXModels("pow_int_base_scalar_exp", npy, 0, 0, false, true, 1);
+}
+
+// A repeated initializer name must not abort the import; the last definition wins, as in onnxruntime.
+TEST_P(Test_ONNX_layers, DuplicateInitializer)
+{
+    testONNXModels("duplicate_initializer");
+}
+
+// The graph simplifier must see the last definition too: the first one would make this a GELU.
+TEST_P(Test_ONNX_layers, DuplicateInitializerSimplifier)
+{
+    testONNXModels("duplicate_initializer_gelu");
 }
 
 TEST_P(Test_ONNX_layers, Exp)
@@ -1611,6 +1673,14 @@ TEST_P(Test_ONNX_layers, Softmax)
         testONNXModels("softmax_axis_1_opset11");
         testONNXModels("log_softmax_axis_0_opset11");
     }
+}
+
+TEST_P(Test_ONNX_layers, Hardmax_opset11)
+{
+    if (backend != DNN_BACKEND_OPENCV || target != DNN_TARGET_CPU)
+        throw SkipTestException("Only the OpenCV CPU backend is supported");
+    testONNXModels("hardmax_11_axis0");
+    testONNXModels("hardmax_11_default");
 }
 
 TEST_P(Test_ONNX_layers, Split_EltwiseMax)
@@ -3965,6 +4035,67 @@ TEST_P(Test_ONNX_layers, MatMulNBits) {
     testONNXModels("matmulnbits_partial_block", npy, 1e-4, 1e-3);   // K=34 not a multiple of block_size=16: partial last block + scalar SIMD tail
 }
 
+// M=1 fuses dequantization into the dot product; the M=3 cases above never reach it.
+TEST_P(Test_ONNX_layers, MatMulNBits_GEMV) {
+    testONNXModels("matmulnbits_gemv", npy, 1e-4, 1e-3);
+    // block narrower than one vector at 512 bits
+    testONNXModels("matmulnbits_gemv_bs16", npy, 1e-4, 1e-3);
+    // K=130, block_size=32: partial last block
+    testONNXModels("matmulnbits_gemv_partial", npy, 1e-4, 1e-3);
+    // 8 bits: no nibble pairing, stays on the staged kernel
+    testONNXModels("matmulnbits_gemv_8bits", npy, 1e-4, 1e-3);
+}
+
+TEST_P(Test_ONNX_layers, MatMulNBits_ZeroPoints) {
+    testONNXModels("matmulnbits_zp", npy, 1e-4, 1e-3);
+    testONNXModels("matmulnbits_gemv_zp", npy, 1e-4, 1e-3);
+    // n_blk=5: the last zero-point byte holds one nibble, not two
+    testONNXModels("matmulnbits_gemv_zp_oddblk", npy, 1e-4, 1e-3);
+    testONNXModels("matmulnbits_zp_empty_tail", npy, 1e-4, 1e-3);
+}
+
+TEST_P(Test_ONNX_layers, GatherBlockQuantized) {
+    testONNXModels("gather_block_quantized", npy, 1e-4, 1e-3);
+    // no zero_points: the symmetric 2^(bits-1) default
+    testONNXModels("gather_block_quantized_nozp", npy, 1e-4, 1e-3);
+    testONNXModels("gather_block_quantized_8bits", npy, 1e-4, 1e-3);
+    // 3 blocks of 16 over 40 values: odd block count and a partial last block
+    testONNXModels("gather_block_quantized_oddblk", npy, 1e-4, 1e-3);
+    // negative indices wrap; a repeated one must give the same row
+    testONNXModels("gather_block_quantized_negidx", npy, 1e-4, 1e-3);
+    // past either end: unlike ONNX Gather, the slice comes back zero rather than failing
+    testONNXModels("gather_block_quantized_oob", npy, 1e-4, 1e-3);
+}
+
+TEST(Test_ONNX_importer, GatherBlockQuantized_uint4_refused)
+{
+    Net net;
+    EXPECT_NO_THROW(net = readNetFromONNX(_tf("models/gather_block_quantized_uint4.onnx")));
+    EXPECT_TRUE(net.empty());
+}
+
+static void testGQAWindowBias(const std::string& name, bool required)
+{
+    Net net = readNetFromONNX(_tf("models/" + name + ".onnx", required), ENGINE_OPENCV);
+    ASSERT_FALSE(net.empty());
+
+    // total_sequence_length is dropped by the importer, so the remaining seven are fed by
+    // name: the order the layer takes them in is not the order the ONNX graph declares.
+    const char* names[] = {"query", "key", "value", "past_key", "past_value",
+                           "seqlens_k", "attention_bias"};
+    for (int i = 0; i < 7; i++)
+        net.setInput(blobFromNPY(_tf("data/input_" + name + format("_%d", i) + ".npy")), names[i]);
+
+    Mat out = net.forward("output");
+    normAssert(blobFromNPY(_tf("data/output_" + name + ".npy")), out, "", 1e-4, 1e-3);
+}
+
+TEST_P(Test_ONNX_layers, GroupQueryAttentionWindowBias) {
+    testGQAWindowBias("gqa_window_bias", required);
+    // a bias of its own per head: one shared across heads cannot catch a head-0 broadcast
+    testGQAWindowBias("gqa_window_bias_perhead", required);
+}
+
 TEST_P(Test_ONNX_layers, ClipDivSharedConstant) {
     testONNXModels("clip_div_shared_constant");
 }
@@ -4121,7 +4252,7 @@ TEST_P(Test_ONNX_layers, getUnconnectedOutLayers)
     if (engine_forced == cv::dnn::ENGINE_ORT)
         applyTestTag(CV_TEST_TAG_DNN_SKIP_PARSER);
 
-    Net net = readNetFromONNX(_tf("models/yolov8x.onnx", false));
+    Net net = readNetFromONNX(_tf("models/yolov8n.onnx", false));
     ASSERT_FALSE(net.empty());
     net.setPreferableBackend(backend);
     net.setPreferableTarget(target);
